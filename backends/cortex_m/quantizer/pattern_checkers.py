@@ -12,8 +12,8 @@ from executorch.backends.cortex_m.quantizer.quantization_configs import (
     CMSIS_SOFTMAX_ZERO_POINT,
 )
 from executorch.backends.cortex_m.utils import (
+    channel_broadcast_operand,
     coerce_int_pair,
-    is_channel_broadcast,
     is_channels_last,
     is_foldable_alpha,
 )
@@ -39,9 +39,7 @@ class CortexMAddMulCheck(PatternCheck):
             if len(node.all_input_nodes) == 2:
                 t1 = get_first_fake_tensor(node.all_input_nodes[0])
                 t2 = get_first_fake_tensor(node.all_input_nodes[1])
-                if t1.shape != t2.shape and not (
-                    is_channel_broadcast(t1, t2) and is_channels_last(t1)
-                ):
+                if t1.shape != t2.shape and channel_broadcast_operand(t1, t2) is None:
                     return False
 
         return True

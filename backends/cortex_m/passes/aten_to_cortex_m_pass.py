@@ -22,6 +22,8 @@ from executorch.backends.cortex_m.quantizer.quantization_configs import (
 from executorch.backends.cortex_m.target_config import CortexMTargetConfig
 
 from executorch.backends.cortex_m.utils import (
+    arithmetic_output_template,
+    channel_broadcast_operand,
     has_qparams,
     is_foldable_alpha,
     minimum_maximum_meta_kernel,
@@ -996,6 +998,43 @@ def _get_dequantize_per_tensor_replacement(
     )
 
 
+def _arithmetic_inputs(node: Node) -> tuple[Node, Node]:
+    # Layouts can change after annotation, e.g. full_like becomes a contiguous full.
+    lhs, rhs = node.args[:2]
+    assert isinstance(lhs, Node) and isinstance(rhs, Node)
+    a, b = get_first_fake_tensor(lhs), get_first_fake_tensor(rhs)
+    broadcast = node.target != exir_ops.edge.aten.div.Tensor
+    if arithmetic_output_template(a, b, allow_channel_broadcast=broadcast) is not None:
+        return lhs, rhs
+
+    full = None
+    if a.shape == b.shape:
+        order = list(get_first_fake_tensor(node).dim_order())
+        if order != [0, 2, 3, 1]:
+            order = list(range(a.dim()))
+    else:
+        full = channel_broadcast_operand(a, b) if broadcast else None
+        if full is None:
+            raise RuntimeError(
+                f"{node.target} cannot broadcast {a.shape} and {b.shape}"
+            )
+        order = [0, 2, 3, 1]
+
+    def align(arg: Node, value: torch.Tensor) -> Node:
+        if list(value.dim_order()) == order or (full is not None and value is not full):
+            return arg
+        with node.graph.inserting_before(node):
+            copy = node.graph.call_function(
+                exir_ops.edge.dim_order_ops._to_dim_order_copy.default,
+                (arg,),
+                {"dim_order": order},
+            )
+            copy.meta["val"] = compute_meta_val(copy)
+            return copy
+
+    return align(lhs, a), align(rhs, b)
+
+
 @AtenToCortexMPass.register_dialect_substitution(exir_ops.edge.aten.add.Tensor)
 @AtenToCortexMPass.register_dialect_substitution(exir_ops.edge.aten.sub.Tensor)
 def _get_add_replacement(
@@ -1068,12 +1107,13 @@ def _get_add_replacement(
     activation_min = node.meta["output_qparams"][0].qmin
     activation_max = node.meta["output_qparams"][0].qmax
 
+    lhs, rhs = _arithmetic_inputs(node)
     args = (
-        node.args[0],
+        lhs,
         zero_point1,
         input1_mult,
         input1_shift,
-        node.args[1],
+        rhs,
         zero_point2,
         input2_mult,
         input2_shift,
@@ -1104,10 +1144,11 @@ def _get_mul_replacement(
     output_mult, output_shift = quantize_multiplier_aot(
         (scale1 * scale2) / output_scale
     )
+    lhs, rhs = _arithmetic_inputs(node)
     args = (
-        node.args[0],
+        lhs,
         zero_point1,
-        node.args[1],
+        rhs,
         zero_point2,
         output_zero_point,
         output_mult,
@@ -1135,10 +1176,11 @@ def _get_div_replacement(
     # carry the effective scale directly rather than encoding it as a
     # multiplier/shift pair (as quantized_mul/add do).
     effective_scale = float(scale1 / (scale2 * output_scale))
+    lhs, rhs = _arithmetic_inputs(node)
     args = (
-        node.args[0],
+        lhs,
         zero_point1,
-        node.args[1],
+        rhs,
         zero_point2,
         output_zero_point,
         effective_scale,
